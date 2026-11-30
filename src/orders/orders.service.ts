@@ -254,12 +254,27 @@ export class OrdersService {
         orderId: fullOrder.id,
         customerName: fullOrder.customer.name,
         whatsappNumber: fullOrder.customer.whatsappNumber,
-        items: dto.items.map((item) => ({
+        channel: 'web',
+        items: pricedItems.map((item) => ({
           name: item.name,
           quantity: item.quantity,
           unit: item.unit,
+          lineTotal: item.price * item.quantity,
         })),
         deliveryAddress: dto.deliveryAddress,
+        deliveryAt: deliveryRun.at,
+        paymentLabel:
+          dto.paymentMethod === 'cash'
+            ? 'Pay on delivery'
+            : paymentUrl
+              ? 'Card (Paystack) — awaiting payment'
+              : 'Card — payment link failed, follow up with the customer',
+        note: dto.note ?? null,
+        subtotal,
+        serviceFee,
+        deliveryFee,
+        discount: discountAmount,
+        total,
         createdAt: fullOrder.createdAt,
       });
     } catch (err) {

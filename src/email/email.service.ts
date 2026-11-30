@@ -1,12 +1,25 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { formatRun } from '../webhooks/delivery.util';
 
 export type NewOrderEmailPayload = {
   orderId: string;
   customerName: string | null;
   whatsappNumber: string;
-  items: { name: string; quantity: number; unit: string }[];
+  channel: 'web' | 'whatsapp';
+  /** lineTotal is the naira value of the line; 0 or missing when unpriced. */
+  items: { name: string; quantity: number; unit: string; lineTotal?: number }[];
   deliveryAddress: string | null;
+  /** Delivery run the customer chose (or the earliest). */
+  deliveryAt: Date | null;
+  /** e.g. "Pay on delivery", "Card — awaiting payment". */
+  paymentLabel: string;
+  note?: string | null;
+  subtotal: number;
+  serviceFee: number;
+  deliveryFee: number;
+  discount: number;
+  total: number;
   createdAt: Date;
 };
 
@@ -26,15 +39,22 @@ export class EmailService {
   /**
    * Fire-and-forget from the caller's perspective — all failures are caught
    * and logged here so a broken mail provider never blocks or delays the
-   * customer-facing WhatsApp reply.
+   * customer-facing reply.
+   *
+   * EMAIL_ADMIN_TO may hold several addresses, comma-separated. The subject
+   * carries the key facts so a phone notification is enough to act on.
    */
   async sendNewOrderNotification(payload: NewOrderEmailPayload): Promise<void> {
-    const adminEmail = this.config.get<string>('email.adminTo');
+    const recipients = (this.config.get<string>('email.adminTo') ?? '')
+      .split(',')
+      .map((address) => address.trim())
+      .filter(Boolean);
     const fromEmail = this.config.get<string>('email.from');
     const fromName = this.config.get<string>('email.fromName') || 'OjaRun';
     const apiToken = this.config.get<string>('email.zeptoApiToken');
+    const adminAppUrl = (this.config.get<string>('adminAppUrl') ?? '').replace(/\/$/, '');
 
-    if (!adminEmail) {
+    if (recipients.length === 0) {
       this.logger.warn('EMAIL_ADMIN_TO is not configured — skipping new order notification email');
       return;
     }
@@ -43,21 +63,60 @@ export class EmailService {
       return;
     }
 
+    const shortId = payload.orderId.slice(0, 8).toUpperCase();
+    const customer = payload.customerName ?? payload.whatsappNumber;
+    const delivery = payload.deliveryAt ? deliveryLabel(payload.deliveryAt) : 'Not set';
+    const channel = payload.channel === 'web' ? 'Website' : 'WhatsApp';
+
+    const subject =
+      `🛒 New order #${shortId}: ${naira(payload.total)}, deliver ${delivery}` +
+      ` (${channel})`;
+
+    const cell = 'padding: 10px 0; border-bottom: 1px solid #EDE8DD; font-size: 15px; color: #2F2A20;';
     const itemRows = payload.items
       .map(
         (item) => `
           <tr>
-            <td style="padding: 10px 0; border-bottom: 1px solid #EDE8DD; font-size: 15px; color: #2F2A20;">${escapeHtml(item.name)}</td>
-            <td style="padding: 10px 0; border-bottom: 1px solid #EDE8DD; font-size: 15px; color: #2F2A20; text-align: right; white-space: nowrap;">${item.quantity} ${escapeHtml(item.unit)}</td>
+            <td style="${cell}">${escapeHtml(item.name)}<br><span style="font-size: 13px; color: #8A8474;">${item.quantity} ${escapeHtml(item.unit)}</span></td>
+            <td style="${cell} text-align: right; white-space: nowrap;">${item.lineTotal ? naira(item.lineTotal) : '<span style="color: #8A5A00;">No price</span>'}</td>
           </tr>`,
       )
       .join('');
+
+    const moneyRow = (label: string, value: string, strong = false) => `
+          <tr>
+            <td style="padding: 4px 0; font-size: ${strong ? 17 : 14}px; color: ${strong ? '#1F3820' : '#5C5646'};${strong ? ' font-weight: 700;' : ''}">${label}</td>
+            <td style="padding: 4px 0; font-size: ${strong ? 17 : 14}px; color: ${strong ? '#1F3820' : '#5C5646'}; text-align: right;${strong ? ' font-weight: 700;' : ''}">${value}</td>
+          </tr>`;
+    const moneyRows = [
+      moneyRow('Items', naira(payload.subtotal)),
+      moneyRow('Service fee', naira(payload.serviceFee)),
+      moneyRow('Delivery fee', naira(payload.deliveryFee)),
+      payload.discount > 0 ? moneyRow('Discount', `−${naira(payload.discount)}`) : '',
+      moneyRow('Total', naira(payload.total), true),
+    ].join('');
 
     const addressBlock = payload.deliveryAddress
       ? `<p style="margin: 0; font-size: 15px; color: #2F2A20;">${escapeHtml(payload.deliveryAddress)}</p>`
       : `<div style="background: #FFF6E9; border: 1px solid #F0C674; padding: 12px 16px; border-radius: 8px; margin: 0;">
            <p style="margin: 0; font-size: 14px; color: #8A5A00;">⚠️ Not provided yet — the customer will need to be asked for it.</p>
          </div>`;
+
+    const noteBlock = payload.note?.trim()
+      ? section(
+          'Customer note',
+          `<p style="margin: 0; font-size: 15px; color: #2F2A20; white-space: pre-wrap;">${escapeHtml(payload.note.trim())}</p>`,
+        )
+      : '';
+
+    const button = adminAppUrl
+      ? `<p style="margin: 8px 0 0 0; text-align: center;">
+           <a href="${escapeHtml(adminAppUrl)}/orders"
+              style="display: inline-block; background: #004A19; color: #ffffff; text-decoration: none; font-weight: 600; font-size: 16px; padding: 14px 28px; border-radius: 8px;">
+             View order #${shortId}
+           </a>
+         </p>`
+      : '';
 
     const html = `
       <!DOCTYPE html>
@@ -71,40 +130,33 @@ export class EmailService {
 
             <!-- Header -->
             <div style="background: #E8F0DC; border-radius: 12px 12px 0 0; padding: 28px 30px;">
-              <p style="margin: 0 0 6px 0; font-size: 13px; font-weight: 700; letter-spacing: 0.5px; color: #2F5233; text-transform: uppercase;">OjaRun</p>
-              <h1 style="margin: 0 0 4px 0; font-size: 24px; color: #1F3820; font-weight: 700;">New order received 🛒</h1>
-              <p style="margin: 0; font-size: 14px; color: #3F5A3F;">Order <strong>#${payload.orderId.slice(0, 8)}</strong> from ${escapeHtml(payload.customerName ?? payload.whatsappNumber)}</p>
+              <p style="margin: 0 0 6px 0; font-size: 13px; font-weight: 700; letter-spacing: 0.5px; color: #2F5233; text-transform: uppercase;">OjaRun · ${channel} order</p>
+              <h1 style="margin: 0 0 4px 0; font-size: 24px; color: #1F3820; font-weight: 700;">New order #${shortId} 🛒</h1>
+              <p style="margin: 0; font-size: 15px; color: #3F5A3F;"><strong>${naira(payload.total)}</strong> · deliver <strong>${escapeHtml(delivery)}</strong></p>
             </div>
 
             <!-- Body -->
             <div style="background: #FFFFFF; padding: 30px;">
+              ${section('Customer', `<p style="margin: 0; font-size: 15px; color: #2F2A20;">${escapeHtml(customer)}${payload.customerName ? ` — ${escapeHtml(payload.whatsappNumber)}` : ''}</p>`)}
+              ${section('Delivery time', `<p style="margin: 0; font-size: 15px; color: #2F2A20;">${escapeHtml(delivery)}</p>`)}
+              ${section('Delivery address', addressBlock)}
+              ${section('Payment', `<p style="margin: 0; font-size: 15px; color: #2F2A20;">${escapeHtml(payload.paymentLabel)}</p>`)}
+              ${noteBlock}
 
-              <table cellpadding="0" cellspacing="0" width="100%" style="margin-bottom: 24px;">
+              <table cellpadding="0" cellspacing="0" width="100%" style="margin-bottom: 12px;">
                 <tr>
-                  <td style="padding-bottom: 6px; font-size: 12px; font-weight: 700; color: #8A8474; text-transform: uppercase; letter-spacing: 0.5px;">Customer</td>
-                </tr>
-                <tr>
-                  <td style="font-size: 15px; color: #2F2A20;">${escapeHtml(payload.customerName ?? '(no name on file)')} — ${payload.whatsappNumber}</td>
-                </tr>
-              </table>
-
-              <table cellpadding="0" cellspacing="0" width="100%" style="margin-bottom: 24px;">
-                <tr>
-                  <td style="padding-bottom: 6px; font-size: 12px; font-weight: 700; color: #8A8474; text-transform: uppercase; letter-spacing: 0.5px;">Delivery address</td>
-                </tr>
-                <tr>
-                  <td>${addressBlock}</td>
-                </tr>
-              </table>
-
-              <table cellpadding="0" cellspacing="0" width="100%" style="margin-bottom: 24px;">
-                <tr>
-                  <td style="padding-bottom: 10px; font-size: 12px; font-weight: 700; color: #8A8474; text-transform: uppercase; letter-spacing: 0.5px;">Items</td>
+                  <td colspan="2" style="padding-bottom: 4px; font-size: 12px; font-weight: 700; color: #8A8474; text-transform: uppercase; letter-spacing: 0.5px;">Items (${payload.items.length})</td>
                 </tr>
                 ${itemRows}
               </table>
 
-              <p style="margin: 0; font-size: 13px; color: #A39D8C;">Placed ${payload.createdAt.toLocaleString('en-NG', { timeZone: 'Africa/Lagos' })}</p>
+              <table cellpadding="0" cellspacing="0" width="100%" style="margin-bottom: 24px;">
+                ${moneyRows}
+              </table>
+
+              ${button}
+
+              <p style="margin: 24px 0 0 0; font-size: 13px; color: #A39D8C;">Placed ${payload.createdAt.toLocaleString('en-NG', { timeZone: 'Africa/Lagos' })}</p>
             </div>
 
             <!-- Footer -->
@@ -119,12 +171,12 @@ export class EmailService {
 
     try {
       await this.send({
-        to: adminEmail,
+        to: recipients,
         toName: 'OjaRun Admin',
         fromEmail: fromEmail ?? '',
         fromName,
         apiToken,
-        subject: `New order from ${payload.customerName ?? payload.whatsappNumber}`,
+        subject,
         html,
       });
     } catch (err) {
@@ -351,7 +403,7 @@ export class EmailService {
   }
 
   private async send(opts: {
-    to: string;
+    to: string | string[];
     toName: string;
     fromEmail: string;
     fromName: string;
@@ -359,6 +411,8 @@ export class EmailService {
     subject: string;
     html: string;
   }): Promise<void> {
+    const recipients = Array.isArray(opts.to) ? opts.to : [opts.to];
+    const toLabel = recipients.join(', ');
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
@@ -377,7 +431,9 @@ export class EmailService {
         },
         body: JSON.stringify({
           from: { address: opts.fromEmail, name: opts.fromName },
-          to: [{ email_address: { address: opts.to, name: opts.toName } }],
+          to: recipients.map((address) => ({
+            email_address: { address, name: opts.toName },
+          })),
           subject: opts.subject,
           htmlbody: opts.html,
         }),
@@ -389,14 +445,52 @@ export class EmailService {
         throw new Error(`ZeptoMail API error ${res.status}: ${errText}`);
       }
 
-      this.logger.log(`Email sent to ${opts.to}: ${opts.subject}`);
+      this.logger.log(`Email sent to ${toLabel}: ${opts.subject}`);
     } catch (err) {
-      this.logger.error(`Failed to send email to ${opts.to}`, err as Error);
+      this.logger.error(`Failed to send email to ${toLabel}`, err as Error);
       throw err;
     } finally {
       clearTimeout(timeout);
     }
   }
+}
+
+function naira(amount: number): string {
+  return `₦${Math.round(amount).toLocaleString('en-NG')}`;
+}
+
+/** WAT date as YYYY-MM-DD. */
+function watDate(at: Date): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Lagos' }).format(at);
+}
+
+/** "today 3 pm", "tomorrow 9 am", or "Tue 2 Dec, 3 pm" further out. */
+function deliveryLabel(at: Date, now = new Date()): string {
+  const hour = Number(
+    new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Africa/Lagos',
+      hour: '2-digit',
+      hourCycle: 'h23',
+    }).format(at),
+  );
+  const time = hour === 12 ? '12 pm' : hour > 12 ? `${hour - 12} pm` : `${hour} am`;
+  const tomorrow = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+  if (watDate(at) === watDate(now)) return `today ${time}`;
+  if (watDate(at) === watDate(tomorrow)) return `tomorrow ${time}`;
+  return `${formatRun(at)}`;
+}
+
+/** Labelled block in the order email. */
+function section(label: string, body: string): string {
+  return `
+              <table cellpadding="0" cellspacing="0" width="100%" style="margin-bottom: 20px;">
+                <tr>
+                  <td style="padding-bottom: 6px; font-size: 12px; font-weight: 700; color: #8A8474; text-transform: uppercase; letter-spacing: 0.5px;">${label}</td>
+                </tr>
+                <tr>
+                  <td>${body}</td>
+                </tr>
+              </table>`;
 }
 
 function escapeHtml(value: string): string {
