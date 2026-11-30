@@ -193,7 +193,6 @@ export class AiService {
     transcript: string,
     existingContext: string | null,
   ): Promise<string | null> {
-    const provider = this.config.get<string>("ai.provider");
     const prompt =
       `Existing customer profile notes (may be empty):\n${existingContext ?? "(none yet)"}\n\n` +
       `New conversation transcript:\n${transcript}\n\n` +
@@ -203,97 +202,150 @@ export class AiService {
       `No markdown, no preamble — output only the updated notes.`;
 
     try {
-      switch (provider) {
-        case "anthropic": {
-          const res = await this.fetchWithTimeout(
-            "https://api.anthropic.com/v1/messages",
-            {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                "x-api-key": this.config.get<string>("ai.apiKey")!,
-                "anthropic-version": "2023-06-01",
-              },
-              body: JSON.stringify({
-                model: this.config.get<string>("ai.model"),
-                max_tokens: 200,
-                messages: [{ role: "user", content: prompt }],
-              }),
-            },
-          );
-          if (!res.ok)
-            throw new Error(`Anthropic summarize error: ${res.statusText}`);
-          const data = await res.json();
-          const textBlock = data.content?.find((b: any) => b.type === "text");
-          return textBlock?.text?.trim() || null;
-        }
-        case "groq":
-        case "openai":
-        case "openrouter": {
-          // 👇 FORCE OpenRouter
-          const apiKey = this.config.get<string>("ai.apiKey") || "";
-          let baseUrl = this.config.get<string>("ai.baseUrl");
-
-          if (apiKey.startsWith("sk-or-v1")) {
-            baseUrl = "https://openrouter.ai/api/v1";
-          }
-
-          if (!baseUrl && apiKey) {
-            baseUrl = "https://openrouter.ai/api/v1";
-          }
-
-          baseUrl =
-            baseUrl ||
-            (provider === "groq"
-              ? "https://api.groq.com/openai/v1"
-              : "https://api.openai.com/v1");
-          const url = `${baseUrl}/chat/completions`;
-
-          const res = await this.fetchWithTimeout(url, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${this.config.get<string>("ai.apiKey")}`,
-            },
-            body: JSON.stringify({
-              model: this.config.get<string>("ai.model"),
-              max_tokens: 200,
-              messages: [{ role: "user", content: prompt }],
-            }),
-          });
-          if (!res.ok)
-            throw new Error(`${provider} summarize error: ${res.statusText}`);
-          const data = await res.json();
-          return data.choices?.[0]?.message?.content?.trim() || null;
-        }
-        case "gemini": {
-          const apiKey = this.config.get<string>("ai.apiKey");
-          const model = this.config.get<string>("ai.model") || "gemini-1.0-pro";
-          const res = await this.fetchWithTimeout(
-            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                contents: [{ role: "user", parts: [{ text: prompt }] }],
-              }),
-            },
-          );
-          if (!res.ok)
-            throw new Error(`Gemini summarize error: ${res.statusText}`);
-          const data = await res.json();
-          return (
-            data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || null
-          );
-        }
-        default:
-          return null;
-      }
+      return await this.completeText(prompt, 200);
     } catch (err) {
       this.logger.warn(
         `Conversation summarization failed (non-fatal): ${(err as Error).message}`,
       );
       return null;
+    }
+  }
+
+  /**
+   * For grocery names we don't sell, pick the closest product from our
+   * catalog by meaning (e.g. "akara" → a beans product). Returns a map from
+   * each asked name to an exact catalog name, or null when nothing is close.
+   * Throws if the AI call fails, so the caller can fall back.
+   */
+  async suggestClosestProducts(
+    askedNames: string[],
+    catalogNames: string[],
+  ): Promise<Map<string, string | null>> {
+    const prompt =
+      `You help a Nigerian grocery delivery service in Ibadan.\n\n` +
+      `Our products:\n${catalogNames.join("\n")}\n\n` +
+      `A customer asked for these, which we don't sell:\n${askedNames.join("\n")}\n\n` +
+      `For each one, pick the single product from our list a shopper would most likely accept instead ` +
+      `(same food, an ingredient to make it, or a close substitute). Use null if nothing is a sensible substitute ` +
+      `(e.g. non-food items). Copy product names exactly from the list.\n\n` +
+      `Answer with only a JSON object mapping each asked name to a product name or null, nothing else.`;
+
+    const text = await this.completeText(prompt, 400);
+    // Models sometimes wrap the JSON in a code fence or a sentence.
+    const jsonText = text?.slice(text.indexOf("{"), text.lastIndexOf("}") + 1);
+    let parsed: any = null;
+    try {
+      parsed = jsonText ? JSON.parse(jsonText) : null;
+    } catch {
+      parsed = null;
+    }
+    if (!parsed || typeof parsed !== "object") {
+      throw new Error("closest-product answer was not JSON");
+    }
+    const exact = new Map(catalogNames.map((n) => [n.toLowerCase(), n]));
+    const result = new Map<string, string | null>();
+    for (const name of askedNames) {
+      const raw = parsed[name] ?? parsed[name.toLowerCase()];
+      result.set(
+        name,
+        typeof raw === "string" ? (exact.get(raw.trim().toLowerCase()) ?? null) : null,
+      );
+    }
+    return result;
+  }
+
+  /** One-shot text completion with the configured provider; throws on failure. */
+  private async completeText(
+    prompt: string,
+    maxTokens: number,
+  ): Promise<string | null> {
+    const provider = this.config.get<string>("ai.provider");
+    switch (provider) {
+      case "anthropic": {
+        const res = await this.fetchWithTimeout(
+          "https://api.anthropic.com/v1/messages",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-api-key": this.config.get<string>("ai.apiKey")!,
+              "anthropic-version": "2023-06-01",
+            },
+            body: JSON.stringify({
+              model: this.config.get<string>("ai.model"),
+              max_tokens: maxTokens,
+              messages: [{ role: "user", content: prompt }],
+            }),
+          },
+        );
+        if (!res.ok)
+          throw new Error(`Anthropic completion error: ${res.statusText}`);
+        const data = await res.json();
+        const textBlock = data.content?.find((b: any) => b.type === "text");
+        return textBlock?.text?.trim() || null;
+      }
+      case "groq":
+      case "openai":
+      case "openrouter": {
+        // 👇 FORCE OpenRouter
+        const apiKey = this.config.get<string>("ai.apiKey") || "";
+        let baseUrl = this.config.get<string>("ai.baseUrl");
+
+        if (apiKey.startsWith("sk-or-v1")) {
+          baseUrl = "https://openrouter.ai/api/v1";
+        }
+
+        if (!baseUrl && apiKey) {
+          baseUrl = "https://openrouter.ai/api/v1";
+        }
+
+        baseUrl =
+          baseUrl ||
+          (provider === "groq"
+            ? "https://api.groq.com/openai/v1"
+            : "https://api.openai.com/v1");
+        const url = `${baseUrl}/chat/completions`;
+
+        const res = await this.fetchWithTimeout(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${this.config.get<string>("ai.apiKey")}`,
+          },
+          body: JSON.stringify({
+            model: this.config.get<string>("ai.model"),
+            max_tokens: maxTokens,
+            messages: [{ role: "user", content: prompt }],
+          }),
+        });
+        if (!res.ok)
+          throw new Error(`${provider} completion error: ${res.statusText}`);
+        const data = await res.json();
+        return data.choices?.[0]?.message?.content?.trim() || null;
+      }
+      case "gemini": {
+        const apiKey = this.config.get<string>("ai.apiKey");
+        const model = this.config.get<string>("ai.model") || "gemini-1.0-pro";
+        const res = await this.fetchWithTimeout(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              contents: [{ role: "user", parts: [{ text: prompt }] }],
+              generationConfig: { maxOutputTokens: maxTokens },
+            }),
+          },
+        );
+        if (!res.ok)
+          throw new Error(`Gemini completion error: ${res.statusText}`);
+        const data = await res.json();
+        return (
+          data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || null
+        );
+      }
+      default:
+        return null;
     }
   }
 

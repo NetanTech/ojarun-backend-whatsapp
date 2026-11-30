@@ -46,8 +46,12 @@ import {
   canonicalItemName,
   MEASURE_UNITS,
 } from "./budget.util";
-import { matchCatalogProduct } from "./product-match.util";
 import {
+  closestCatalogProduct,
+  matchCatalogProduct,
+} from "./product-match.util";
+import {
+  displayUnit,
   findLiveProduct,
   formatNaira,
   prefersWorth,
@@ -634,9 +638,45 @@ function looksLikeAddress(text: string, gate?: ItemGate | null): boolean {
   return false;
 }
 
+/** How long the bot waits after a customer's last text before replying. */
+const REPLY_DEBOUNCE_MS = 5_000;
+
+/** A saved inbound message waiting for the bot's reply. */
+type BufferedInbound = {
+  msg: any;
+  text: string | null;
+  wamid: string;
+  whatsappNumber: string;
+  isNewCustomer: boolean;
+};
+
+/**
+ * Messages that must be answered on their own, not merged into the list
+ * lines around them: confirm, cancel, "what's on my list", or a bare number
+ * (a delivery-time choice or a quantity answer).
+ */
+function isStandaloneCommand(text: string): boolean {
+  const t = text.trim();
+  if (!t) return false;
+  return (
+    CONFIRM_PHRASES.has(normalizeForConfirmCheck(t)) ||
+    looksLikeCancelRequest(t) ||
+    looksLikeRepeatList(t) ||
+    looksLikeCartRequest(t) ||
+    /^\d{1,2}$/.test(t)
+  );
+}
+
 @Controller("webhooks/whatsapp")
 export class WebhooksController {
   private readonly logger = new Logger(WebhooksController.name);
+  /** Texts held per customer until they stop typing. In memory: one instance. */
+  private readonly textBuffers = new Map<
+    string,
+    { entries: BufferedInbound[]; timer: ReturnType<typeof setTimeout> | null }
+  >();
+  /** Per-customer reply queue, so replies never overlap or reorder. */
+  private readonly replyChains = new Map<string, Promise<void>>();
 
   constructor(
     private readonly config: ConfigService,
@@ -730,8 +770,6 @@ export class WebhooksController {
     const conversation = await this.conversations.getOrCreateActive(
       customer.id,
     );
-    await this.catalog.ensureFresh();
-    const gate = this.catalog;
 
     const bodyText = msg.type === "text" ? (msg.text?.body ?? null) : null;
 
@@ -753,21 +791,6 @@ export class WebhooksController {
         `📝 Multi-line message detected (${lines.length} lines): ${processedText}`,
       );
     }
-
-    const threadHistory = processedText
-      ? await this.prisma.message.findMany({
-          where: { sessionId: conversation.id, body: { not: null } },
-          orderBy: { createdAt: "desc" },
-          take: 12,
-        })
-      : [];
-
-    const formattedHistory = threadHistory.reverse().map((m) => ({
-      role: (m.direction === MessageDirection.inbound
-        ? "user"
-        : "assistant") as "user" | "assistant",
-      content: m.body!,
-    }));
 
     try {
       await this.prisma.message.create({
@@ -797,6 +820,131 @@ export class WebhooksController {
     this.logger.log(
       `Inbound [${whatsappNumber}]: ${processedText ?? `[${msg.type}]`}`,
     );
+
+    const inbound: BufferedInbound = {
+      msg,
+      text: processedText,
+      wamid,
+      whatsappNumber,
+      isNewCustomer,
+    };
+    if (msg.type === "text" && processedText) {
+      // Customers often send a list one line per message. Wait until they
+      // pause before answering, so the bot doesn't cut them short.
+      this.bufferText(customer.id, inbound);
+    } else {
+      // Pins, buttons, voice notes: answer any waiting text first, then this.
+      this.flushTextBuffer(customer.id);
+      this.queueReply(customer.id, [inbound]);
+    }
+  }
+
+  /** Hold a text message; the timer restarts with every new message. */
+  private bufferText(customerId: string, inbound: BufferedInbound): void {
+    const buffer = this.textBuffers.get(customerId) ?? {
+      entries: [],
+      timer: null,
+    };
+    buffer.entries.push(inbound);
+    if (buffer.timer) clearTimeout(buffer.timer);
+    buffer.timer = setTimeout(
+      () => this.flushTextBuffer(customerId),
+      REPLY_DEBOUNCE_MS,
+    );
+    this.textBuffers.set(customerId, buffer);
+  }
+
+  /**
+   * Answer the held messages. Consecutive list lines are joined into one
+   * message; commands like "that's all" or "cancel" keep their own turn,
+   * after the lines before them.
+   */
+  private flushTextBuffer(customerId: string): void {
+    const buffer = this.textBuffers.get(customerId);
+    if (!buffer) return;
+    if (buffer.timer) clearTimeout(buffer.timer);
+    this.textBuffers.delete(customerId);
+
+    let group: BufferedInbound[] = [];
+    for (const entry of buffer.entries) {
+      if (isStandaloneCommand(entry.text ?? "")) {
+        if (group.length > 0) this.queueReply(customerId, group);
+        this.queueReply(customerId, [entry]);
+        group = [];
+      } else {
+        group.push(entry);
+      }
+    }
+    if (group.length > 0) this.queueReply(customerId, group);
+  }
+
+  /** Replies for one customer run one at a time, in the order received. */
+  private queueReply(customerId: string, entries: BufferedInbound[]): void {
+    const previous = this.replyChains.get(customerId) ?? Promise.resolve();
+    const next = previous
+      .then(() => this.respondToInbound(customerId, entries))
+      .catch((error) =>
+        this.logger.error(
+          `Failed to reply to wamid=${entries.map((e) => e.wamid).join(",")}`,
+          error as Error,
+        ),
+      );
+    this.replyChains.set(customerId, next);
+    void next.finally(() => {
+      if (this.replyChains.get(customerId) === next) {
+        this.replyChains.delete(customerId);
+      }
+    });
+  }
+
+  private async respondToInbound(
+    customerId: string,
+    entries: BufferedInbound[],
+  ): Promise<void> {
+    const last = entries[entries.length - 1];
+    const { msg, whatsappNumber } = last;
+    const isNewCustomer = entries.some((e) => e.isNewCustomer);
+    const texts = entries
+      .map((e) => e.text?.trim().replace(/[,;.]+$/, ""))
+      .filter((t): t is string => !!t);
+    const processedText =
+      entries.length > 1 ? texts.join(", ") : (last.text ?? null);
+    if (entries.length > 1) {
+      this.logger.log(
+        `📝 Combined ${entries.length} messages [${whatsappNumber}]: ${processedText}`,
+      );
+    }
+
+    const customer = await this.prisma.customer.findUniqueOrThrow({
+      where: { id: customerId },
+    });
+    const conversation =
+      await this.conversations.getOrCreateActive(customerId);
+    await this.catalog.ensureFresh();
+    const gate = this.catalog;
+
+    // Earlier chat for the AI, without the messages being answered now.
+    const wamids = entries.map((e) => e.wamid);
+    const threadHistory = processedText
+      ? await this.prisma.message.findMany({
+          where: {
+            sessionId: conversation.id,
+            body: { not: null },
+            OR: [
+              { whatsappMessageId: null },
+              { whatsappMessageId: { notIn: wamids } },
+            ],
+          },
+          orderBy: { createdAt: "desc" },
+          take: 12,
+        })
+      : [];
+    const formattedHistory = threadHistory.reverse().map((m) => ({
+      role: (m.direction === MessageDirection.inbound
+        ? "user"
+        : "assistant") as "user" | "assistant",
+      content: m.body!,
+    }));
 
     const handoff = await this.prisma.conversations.findUnique({
       where: { customer_id: customer.id },
@@ -1270,8 +1418,17 @@ export class WebhooksController {
     const resolved = this.resolveDraftFromAiOrMessage(bodyText, aiResult);
 
     if (resolved?.type === "draft_update") {
-      const catalogItems = resolved.items.filter(
+      const askedItems = resolved.items.filter(
         (item) => !isJunkItemName(item.name),
+      );
+      // Items we don't sell stay off the list; the same reply names them and
+      // suggests the closest product, without stopping to ask about them.
+      const unavailable = this.findUnavailableItems(askedItems);
+      const catalogItems = askedItems.filter(
+        (item) => !unavailable.includes(item),
+      );
+      const unavailableNote = await this.formatUnavailableNote(
+        unavailable.map((item) => item.name),
       );
 
       const QUANTITY_TOKEN_RE = new RegExp(
@@ -1311,6 +1468,7 @@ export class WebhooksController {
           conversationId,
           whatsappNumber,
           `Got it. Today's prices are below — reply with any missing amounts in *one message*.`,
+          unavailableNote,
         );
         return;
       }
@@ -1349,6 +1507,8 @@ export class WebhooksController {
           draftSummary += `\n⚠️ Still need your location pin — share it via WhatsApp Location when you're ready.`;
         }
 
+        if (unavailableNote) draftSummary += `\n\n${unavailableNote}`;
+
         draftSummary += `\n\nChange anything with *"remove turkey"* or *"rice 3 congo"*. Say *"that's all"* when you're ready to confirm.`;
 
         await this.sendAndLog(
@@ -1356,6 +1516,22 @@ export class WebhooksController {
           conversationId,
           whatsappNumber,
           draftSummary,
+        );
+        return;
+      }
+
+      if (unavailableNote) {
+        // Nothing in this message is something we sell.
+        const draft = await this.getSanitizedDraft(conversationId);
+        const footer =
+          draft.items.length > 0
+            ? `Add other items, or say *"that's all"* when you're ready to confirm.`
+            : `Send the other items you need and I'll price them.`;
+        await this.sendAndLog(
+          customerId,
+          conversationId,
+          whatsappNumber,
+          `${unavailableNote}\n\n${footer}`,
         );
         return;
       }
@@ -2575,6 +2751,61 @@ export class WebhooksController {
     });
   }
 
+  /**
+   * Items that match no live product. Empty when the catalog hasn't loaded,
+   * so a DB hiccup never makes everything look unavailable.
+   */
+  private findUnavailableItems<T extends { name: string }>(items: T[]): T[] {
+    if (this.catalog.getProducts().length === 0) return [];
+    return items.filter((item) => !this.catalog.match(item.name));
+  }
+
+  /**
+   * "We don't sell these yet" block, each with the closest product we do
+   * sell. No question — the customer can keep sending their list.
+   */
+  private async formatUnavailableNote(names: string[]): Promise<string> {
+    if (names.length === 0) return "";
+    const products = this.catalog.getProducts();
+    const labels = names.map((name) => canonicalItemName(name) || name.trim());
+
+    // The AI picks by meaning ("akara" → beans); if it's down, fall back to
+    // spelling ("plantian" → Unripe Plantain).
+    let suggestions: Map<string, string | null> | null = null;
+    try {
+      suggestions = await this.ai.suggestClosestProducts(
+        labels,
+        products.map((p) => p.name),
+      );
+    } catch (error) {
+      this.logger.warn(
+        `Closest-product AI failed, using spelling match: ${(error as Error).message}`,
+      );
+    }
+    const byName = new Map(products.map((p) => [p.name, p]));
+
+    let firstSuggestion: string | null = null;
+    const lines = labels.map((label) => {
+      const suggested = suggestions?.get(label);
+      const closest = suggestions
+        ? suggested
+          ? (byName.get(suggested) ?? null)
+          : null
+        : closestCatalogProduct(label, products);
+      if (!closest) return `• ${label}`;
+      const unit = displayUnit(String(closest.unit || "unit"));
+      firstSuggestion ??= prefersWorth(closest.name)
+        ? `${closest.name} N2000`
+        : `${closest.name} 1 ${unit}`;
+      return `• ${label} → closest we have: *${closest.name}* (${formatNaira(Number(closest.currentPrice))} / ${unit})`;
+    });
+    let note = `❌ *We don't sell ${names.length === 1 ? "this" : "these"} yet:*\n${lines.join("\n")}`;
+    if (firstSuggestion) {
+      note += `\nWant the closest one? Just add it, e.g. "${firstSuggestion}".`;
+    }
+    return note;
+  }
+
   private async quantityPromptFor(itemName: string): Promise<string> {
     const products = await this.loadAvailableProducts();
     return quoteQuantityPrompt(itemName, findLiveProduct(itemName, products));
@@ -2631,6 +2862,8 @@ export class WebhooksController {
     conversationId: string,
     whatsappNumber: string,
     intro: string,
+    /** Extra block shown above the footer, e.g. the "we don't sell these" note. */
+    note = "",
   ): Promise<void> {
     const draft = await this.getSanitizedDraft(conversationId);
     const pending = (
@@ -2664,6 +2897,8 @@ export class WebhooksController {
     } else {
       body += `\n\n📍 Send your area/landmark when you're ready (e.g. "Bodija, near UI gate").`;
     }
+
+    if (note) body += `\n\n${note}`;
 
     body += `\n\nChange anything with *"remove turkey"* or *"pepper N2000"*. Say *"that's all"* when the list is right.`;
 
