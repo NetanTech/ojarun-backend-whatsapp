@@ -1846,12 +1846,24 @@ export class WebhooksController {
         orderId: createdOrder.id,
         customerName: customer?.name ?? null,
         whatsappNumber: whatsappNumber,
-        items: draft.items.map((item) => ({
+        channel: "whatsapp",
+        items: pricedItems.map((item) => ({
           name: item.name,
           quantity: item.quantity,
           unit: item.unit,
+          lineTotal: item.lineTotal,
         })),
         deliveryAddress: finalAddress ?? null,
+        deliveryAt: deliveryRun.at,
+        // The Paystack link is sent right after this email.
+        paymentLabel: allPriced
+          ? "Card (Paystack link sent to customer)"
+          : "Not yet — some items have no price; the team must confirm the total",
+        subtotal: subtotalNaira,
+        serviceFee,
+        deliveryFee,
+        discount: 0,
+        total: totalNaira,
         createdAt: createdOrder.createdAt,
       });
     } catch (emailError) {
