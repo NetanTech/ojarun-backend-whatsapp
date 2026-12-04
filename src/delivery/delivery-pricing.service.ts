@@ -42,10 +42,10 @@ export class DeliveryPricingService {
 
   private get rates() {
     return {
-      originLat: this.config.get<number>('delivery.originLat') ?? 7.4503374,
-      originLng: this.config.get<number>('delivery.originLng') ?? 3.907946,
+      originLat: this.config.get<number>('delivery.originLat') ?? 7.4359015,
+      originLng: this.config.get<number>('delivery.originLng') ?? 3.9157404,
       originName:
-        this.config.get<string>('delivery.originName') ?? 'UI Second Gate',
+        this.config.get<string>('delivery.originName') ?? 'Bodija Market, Ibadan',
       roadFactor: this.config.get<number>('delivery.roadFactor') ?? 1.3,
       flatFee: this.config.get<number>('delivery.flatFeeNaira') ?? 1300,
       flatKm: this.config.get<number>('delivery.flatKm') ?? 4,
@@ -139,10 +139,8 @@ export class DeliveryPricingService {
     const match = matchIbadanArea(address);
     if (!match) return null;
 
-    // The precomputed roadKm values were measured from the OLD origin (Bodija
-    // Market), so they no longer apply. Measure from the current origin, the
-    // same way a map pin is priced when road routing is unavailable.
-    const distanceKm = this.distanceFromOriginKm(match.area.lat, match.area.lng);
+    // Precomputed driving distance from Bodija Market.
+    const distanceKm = match.area.roadKm;
     return {
       fee: this.feeForDistanceKm(distanceKm),
       distanceKm,
@@ -231,7 +229,7 @@ export class DeliveryPricingService {
   }
 
   /**
-   * Pin-first pricing: real road distance from the origin (UI Second Gate) to the customer's pin.
+   * Pin-first pricing: real road distance from the origin (Bodija Market) to the customer's pin.
    * This is the only path web + WhatsApp should use for billing.
    */
   async quoteForCoords(
