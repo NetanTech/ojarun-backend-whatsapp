@@ -103,14 +103,14 @@ Your job each turn:
       process.env.ORS_TLS_INSECURE === 'true' ||
       (process.env.NODE_ENV ?? 'development') !== 'production',
   },
-  // Distance-based delivery pricing. Origin is UI Second Gate, Ibadan — every
+  // Distance-based delivery pricing. Origin is Bodija Market, Ibadan: every
   // fee is measured from there. Rates are env-tunable so pricing can change
   // without a code deploy.
   delivery: {
-    // UI Second Gate (Agbowo side), Ibadan, from the owner's Google Maps pin.
-    originLat: parseFloat(process.env.DELIVERY_ORIGIN_LAT ?? '7.4503374'),
-    originLng: parseFloat(process.env.DELIVERY_ORIGIN_LNG ?? '3.907946'),
-    originName: process.env.DELIVERY_ORIGIN_NAME ?? 'UI Second Gate, Ibadan',
+    // Bodija Market, Ibadan.
+    originLat: parseFloat(process.env.DELIVERY_ORIGIN_LAT ?? '7.4359015'),
+    originLng: parseFloat(process.env.DELIVERY_ORIGIN_LNG ?? '3.9157404'),
+    originName: process.env.DELIVERY_ORIGIN_NAME ?? 'Bodija Market, Ibadan',
     // Straight-line km get multiplied by this to approximate road distance.
     roadFactor: parseFloat(process.env.DELIVERY_ROAD_FACTOR ?? '1.3'),
     // Owner's formula (Nov 2026): up to flatKm costs a flat flatFee; above
