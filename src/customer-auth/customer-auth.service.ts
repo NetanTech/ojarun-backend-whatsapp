@@ -77,7 +77,14 @@ export class CustomerAuthService {
         select: { id: true },
       });
       if (referrer && referrer.id !== existingByPhone?.id) {
-        referredById = referrer.id;
+        const priorOrders = existingByPhone
+          ? await this.prisma.order.count({ where: { customerId: existingByPhone.id } })
+          : 0;
+        // Only a genuinely new customer can be attributed. A WhatsApp customer
+        // who already placed an order can still create an account and refer others.
+        if (priorOrders === 0) {
+          referredById = referrer.id;
+        }
       }
     }
 

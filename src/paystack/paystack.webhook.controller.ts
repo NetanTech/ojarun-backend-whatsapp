@@ -83,16 +83,23 @@ export class PaystackWebhookController {
       return { received: true };
     }
 
+    const amountDue = Number(order.total);
+    if (
+      verified.amountNaira != null &&
+      Math.abs(verified.amountNaira - amountDue) > 1
+    ) {
+      this.logger.warn(
+        `Paystack amount ${verified.amountNaira} does not match order ${order.id} amount due ${amountDue}`,
+      );
+      return { received: true };
+    }
+
     const updated = await this.prisma.order.update({
       where: { id: order.id },
       data: {
         paymentStatus: PaymentStatus.paid,
         status: OrderStatus.confirmed,
         paidAt: new Date(),
-        total:
-          verified.amountNaira != null
-            ? new Prisma.Decimal(verified.amountNaira)
-            : order.total,
       },
       include: { customer: true },
     });

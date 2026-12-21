@@ -33,6 +33,8 @@ import { EmailService } from "../email/email.service";
 import { PaystackService } from "../paystack/paystack.service";
 import { AddressValidationService } from "../delivery/address-validation.service";
 import { DeliveryPricingService } from "../delivery/delivery-pricing.service";
+import { WalletService } from "../wallet/wallet.service";
+import { naira } from "../wallet/wallet.util";
 import { AdminNotificationService } from "../admins/admin-notification.service";
 import { CatalogLookupService } from "./catalog-lookup.service";
 import {
@@ -690,6 +692,7 @@ export class WebhooksController {
     private readonly adminNotification: AdminNotificationService,
     private readonly catalog: CatalogLookupService,
     private readonly deliveryPricing: DeliveryPricingService,
+    private readonly wallet: WalletService,
   ) {}
 
   private get gate(): ItemGate {
@@ -1750,11 +1753,20 @@ export class WebhooksController {
       return;
     }
 
-    // Launch offer, same rule as website orders.
-    const launchDiscount = await this.deliveryPricing.launchDiscountFor(customerId);
-    const deliveryFee = launchDiscount
-      ? this.deliveryPricing.discountedFee(deliveryQuote.fee, launchDiscount.percent)
-      : deliveryQuote.fee;
+    // New-customer delivery offer, same rule as website orders.
+    const newCustomerOffer = await this.wallet.deliveryOfferFor(
+      customerId,
+      deliveryQuote.fee,
+    );
+    const launchDiscount = newCustomerOffer.eligible
+      ? null
+      : await this.deliveryPricing.launchDiscountFor(customerId);
+    const deliveryDiscount = newCustomerOffer.eligible ? newCustomerOffer.discount : 0;
+    const deliveryFee = newCustomerOffer.eligible
+      ? naira(deliveryQuote.fee - deliveryDiscount)
+      : launchDiscount
+        ? this.deliveryPricing.discountedFee(deliveryQuote.fee, launchDiscount.percent)
+        : deliveryQuote.fee;
     // Tiered by items value, same rule as website orders.
     const serviceFee = serviceFeeFor(subtotalNaira, serviceFeeRuleFrom(this.config));
     const totalNaira = subtotalNaira + serviceFee + deliveryFee;
@@ -1782,6 +1794,7 @@ export class WebhooksController {
           subtotal: new Prisma.Decimal(subtotalNaira.toFixed(2)),
           agentFee: new Prisma.Decimal(serviceFee.toFixed(2)),
           deliveryFee: new Prisma.Decimal(deliveryFee.toFixed(2)),
+          deliveryDiscountAmount: new Prisma.Decimal(deliveryDiscount.toFixed(2)),
           deliveryDistanceKm:
             deliveryQuote.distanceKm != null
               ? new Prisma.Decimal(deliveryQuote.distanceKm.toFixed(2))
@@ -1809,6 +1822,14 @@ export class WebhooksController {
 
       return order;
     });
+
+    await this.wallet.reserveCheckout({
+      customerId,
+      orderId: createdOrder.id,
+      deliveryDiscount,
+      walletAmount: 0,
+    });
+    await this.wallet.onOrderPlaced(createdOrder.id);
 
     try {
       await this.adminNotification.notifyAdminsOfNewOrder(
@@ -2723,6 +2744,7 @@ export class WebhooksController {
         },
       });
       cancelledIds.push(order.id.slice(0, 8).toUpperCase());
+      await this.wallet.onOrderCancelled(order.id);
     }
 
     await this.conversations.closeSession(conversationId);

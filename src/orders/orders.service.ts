@@ -14,6 +14,8 @@ import { AdminNotificationService } from '../admins/admin-notification.service';
 import { PromoCodesService } from '../promo-codes/promo-codes.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { RewardsService } from '../rewards/rewards.service';
+import { WalletService } from '../wallet/wallet.service';
+import { naira } from '../wallet/wallet.util';
 import { DeliveryPricingService } from '../delivery/delivery-pricing.service';
 import { AssignmentsService } from '../assignments/assignments.service';
 import { serviceFeeFor, serviceFeeRuleFrom } from '../common/service-fee.util';
@@ -44,6 +46,7 @@ export class OrdersService {
     private readonly promoCodes: PromoCodesService,
     private readonly notifications: NotificationsService,
     private readonly rewards: RewardsService,
+    private readonly wallet: WalletService,
     private readonly deliveryPricing: DeliveryPricingService,
     private readonly assignments: AssignmentsService,
   ) {}
@@ -132,16 +135,44 @@ export class OrdersService {
         'We only deliver within Ibadan for now. Move the pin to your drop-off point inside Ibadan.',
       );
     }
-    // Launch offer (e.g. 30% off delivery on a customer's first 3 orders).
-    const launchDiscount = await this.deliveryPricing.launchDiscountFor(customerId);
-    const deliveryFee = launchDiscount
-      ? this.deliveryPricing.discountedFee(deliveryQuote.fee, launchDiscount.percent)
-      : deliveryQuote.fee;
+    // New-customer ₦500 delivery offer takes priority over the older launch percent.
+    const newCustomerOffer = await this.wallet.deliveryOfferFor(
+      customerId,
+      deliveryQuote.fee,
+    );
+    const launchDiscount = newCustomerOffer.eligible
+      ? null
+      : await this.deliveryPricing.launchDiscountFor(customerId);
+    const deliveryDiscount = newCustomerOffer.eligible ? newCustomerOffer.discount : 0;
+    const deliveryFee = newCustomerOffer.eligible
+      ? naira(deliveryQuote.fee - deliveryDiscount)
+      : launchDiscount
+        ? this.deliveryPricing.discountedFee(deliveryQuote.fee, launchDiscount.percent)
+        : deliveryQuote.fee;
     // Based on the items' value before any promo discount.
     const serviceFee = this.serviceFeeFor(subtotal);
 
+    const goodsTotal = Math.max(subtotal - discountAmount, 0);
+    const cheapestLine = Math.min(
+      ...pricedItems.map((item) => item.price * item.quantity),
+    );
+    let walletAmount = 0;
+    if (dto.useWallet) {
+      const preview = await this.wallet.checkoutPreview(
+        customerId,
+        goodsTotal,
+        cheapestLine,
+      );
+      if (!preview.canRedeem) {
+        throw new BadRequestException(
+          'Your wallet balance needs to cover at least one item before you can use it.',
+        );
+      }
+      walletAmount = preview.applicable;
+    }
+
     const total = Math.max(
-      subtotal + serviceFee + deliveryFee - discountAmount,
+      subtotal + serviceFee + deliveryFee - discountAmount - walletAmount,
       0,
     );
     const paystackRef = `oja_${randomBytes(8).toString('hex')}`;
@@ -174,6 +205,8 @@ export class OrdersService {
           paystackReference: paystackRef,
           promoCodeId,
           discountAmount: new Prisma.Decimal(discountAmount.toFixed(2)),
+          walletAmount: new Prisma.Decimal(walletAmount.toFixed(2)),
+          deliveryDiscountAmount: new Prisma.Decimal(deliveryDiscount.toFixed(2)),
         },
       });
 
@@ -192,6 +225,25 @@ export class OrdersService {
 
       return order;
     });
+
+    try {
+      await this.wallet.reserveCheckout({
+        customerId,
+        orderId: created.id,
+        deliveryDiscount,
+        walletAmount,
+      });
+    } catch (err) {
+      await this.prisma.order.update({
+        where: { id: created.id },
+        data: {
+          status: OrderStatus.cancelled,
+          cancelReason: 'Wallet or delivery offer could not be reserved',
+        },
+      });
+      throw err;
+    }
+    await this.wallet.onOrderPlaced(created.id);
 
     const fullOrder = await this.prisma.order.findUniqueOrThrow({
       where: { id: created.id },
@@ -297,6 +349,8 @@ export class OrdersService {
       deliveryDistanceKm: deliveryQuote.distanceKm,
       total,
       discountAmount,
+      walletAmount,
+      deliveryDiscountAmount: deliveryDiscount,
       status: initialStatus,
       paymentMethod: dto.paymentMethod,
       paymentUrl,
@@ -349,6 +403,7 @@ export class OrdersService {
       OrderStatus.cancelled,
     );
     await this.assignments.markReleasedForOrder(id);
+    await this.wallet.onOrderCancelled(id);
     return this.serializeForCustomer(updated);
   }
 
@@ -372,7 +427,7 @@ export class OrdersService {
 
     const updated = await this.prisma.order.update({
       where: { id },
-      data: { status: OrderStatus.delivered },
+      data: { status: OrderStatus.delivered, deliveredAt: new Date() },
       include: { items: { include: { product: true } } },
     });
     await this.notifications.notifyOrderStatus(
@@ -381,7 +436,7 @@ export class OrdersService {
       OrderStatus.delivered,
     );
     await this.assignments.markCompletedForOrder(id);
-    await this.rewards.awardForDeliveredOrder(id);
+    await this.wallet.onOrderDelivered(id);
     return this.serializeForCustomer(updated);
   }
 
@@ -398,6 +453,9 @@ export class OrdersService {
     deliveryLat: number | null;
     deliveryLng: number | null;
     discountAmount: Prisma.Decimal;
+    walletAmount?: Prisma.Decimal;
+    deliveryDiscountAmount?: Prisma.Decimal;
+    deliveredAt?: Date | null;
     cancelReason: string | null;
     customerNotes: string | null;
     deliveryAt: Date | null;
@@ -462,6 +520,9 @@ export class OrdersService {
           ? Number(order.deliveryDistanceKm)
           : null,
       discount: Number(order.discountAmount),
+      walletAmount: Number(order.walletAmount ?? 0),
+      deliveryDiscountAmount: Number(order.deliveryDiscountAmount ?? 0),
+      deliveredAt: order.deliveredAt ?? null,
       total: Number(order.total),
       cancelReason: order.cancelReason || undefined,
       payment: {
@@ -592,7 +653,10 @@ export class OrdersService {
     }
     const order = await this.prisma.order.update({
       where: { id },
-      data: { status: dto.status },
+      data: {
+        status: dto.status,
+        ...(dto.status === OrderStatus.delivered ? { deliveredAt: new Date() } : {}),
+      },
       include: {
         customer: true,
         items: {
@@ -615,10 +679,11 @@ export class OrdersService {
     }
     if (order.status === OrderStatus.delivered) {
       await this.assignments.markCompletedForOrder(order.id);
-      await this.rewards.awardForDeliveredOrder(order.id);
+      await this.wallet.onOrderDelivered(order.id);
     }
     if (order.status === OrderStatus.cancelled) {
       await this.assignments.markReleasedForOrder(order.id);
+      await this.wallet.onOrderCancelled(order.id);
     }
     const claim = await this.assignments.getActiveClaim(order.id);
     return { ...this.serializeDetail(order), assignment: claim };
@@ -676,6 +741,9 @@ export class OrdersService {
     agentFee: Prisma.Decimal;
     deliveryFee: Prisma.Decimal;
     deliveryDistanceKm: Prisma.Decimal | null;
+    discountAmount?: Prisma.Decimal;
+    walletAmount?: Prisma.Decimal;
+    deliveryDiscountAmount?: Prisma.Decimal;
     createdAt: Date;
     updatedAt: Date;
     channel: string;
@@ -741,6 +809,9 @@ export class OrdersService {
         order.deliveryDistanceKm != null
           ? Number(order.deliveryDistanceKm)
           : null,
+      discountAmount: Number(order.discountAmount ?? 0),
+      walletAmount: Number(order.walletAmount ?? 0),
+      deliveryDiscountAmount: Number(order.deliveryDiscountAmount ?? 0),
       total,
     };
   }

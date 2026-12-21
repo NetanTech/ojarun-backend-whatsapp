@@ -1,6 +1,8 @@
 import { Body, Controller, Get, Header, HttpCode, Post, UseGuards } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { DeliveryPricingService } from './delivery-pricing.service';
+import { WalletService } from '../wallet/wallet.service';
+import { naira } from '../wallet/wallet.util';
 import { DeliveryQuoteDto } from './dto/delivery-quote.dto';
 import { CustomerJwtAuthGuard } from '../customer-auth/customer-jwt-auth.guard';
 import {
@@ -15,6 +17,7 @@ import { serviceFeeFor, serviceFeeRuleFrom } from '../common/service-fee.util';
 export class DeliveryController {
   constructor(
     private readonly pricing: DeliveryPricingService,
+    private readonly wallet: WalletService,
     private readonly config: ConfigService,
   ) {}
 
@@ -49,12 +52,24 @@ export class DeliveryController {
     );
     // Same launch-offer check that createFromWeb uses, so the preview matches
     // what the order will be charged.
-    const launch = await this.pricing.launchDiscountFor(customer.id);
+    const newCustomerOffer = await this.wallet.deliveryOfferFor(customer.id, quote.fee);
+    const launch = newCustomerOffer.eligible
+      ? null
+      : await this.pricing.launchDiscountFor(customer.id);
 
     return {
-      deliveryFee: launch
-        ? this.pricing.discountedFee(quote.fee, launch.percent)
-        : quote.fee,
+      deliveryFee: newCustomerOffer.eligible
+        ? naira(quote.fee - newCustomerOffer.discount)
+        : launch
+          ? this.pricing.discountedFee(quote.fee, launch.percent)
+          : quote.fee,
+      newCustomerDiscount: newCustomerOffer.eligible
+        ? {
+            amount: newCustomerOffer.discount,
+            originalFee: quote.fee,
+            remaining: newCustomerOffer.remaining,
+          }
+        : null,
       launchDiscount: launch
         ? {
             percent: launch.percent,

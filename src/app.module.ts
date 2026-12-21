@@ -32,6 +32,7 @@ import { CustomerChatModule } from './customer-chat/customer-chat.module';
 import { ReviewsModule } from './reviews/reviews.module';
 import { DeliveryModule } from './delivery/delivery.module';
 import { AssignmentsModule } from './assignments/assignments.module';
+import { WalletModule } from './wallet/wallet.module';
 
 @Module({
   imports: [
@@ -68,6 +69,7 @@ import { AssignmentsModule } from './assignments/assignments.module';
     ReviewsModule,
     DeliveryModule,
     AssignmentsModule,
+    WalletModule,
   ],
 })
 export class AppModule {}
