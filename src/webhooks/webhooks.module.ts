@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { WebhooksController } from './webhooks.controller';
 import { DeliveryModule } from '../delivery/delivery.module';
+import { WalletModule } from '../wallet/wallet.module';
 import { AiService } from './ai.service';
 import { ConversationService } from './conversation.service';
 import { WhatsappModule } from '../whatsapp/whatsapp.module';
@@ -17,6 +18,7 @@ import { CatalogLookupService } from './catalog-lookup.service';
     EmailModule,
     PaystackModule,
     DeliveryModule,
+    WalletModule,
   ],
   controllers: [WebhooksController],
   providers: [

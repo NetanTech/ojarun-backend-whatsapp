@@ -14,6 +14,7 @@ import {
   MaxLength,
   IsISO8601,
   Matches,
+  IsBoolean,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { OrderStatus } from '@prisma/client';
@@ -122,4 +123,9 @@ export class CreateOrderDto {
   @IsString()
   @MaxLength(50)
   promoCode?: string;
+
+  /** Apply available wallet credit to the goods portion of this order. */
+  @IsOptional()
+  @IsBoolean()
+  useWallet?: boolean;
 }

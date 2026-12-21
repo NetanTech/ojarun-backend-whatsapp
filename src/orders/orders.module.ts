@@ -10,6 +10,7 @@ import { AdminNotificationService } from '../admins/admin-notification.service';
 import { PromoCodesModule } from '../promo-codes/promo-codes.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { RewardsModule } from '../rewards/rewards.module';
+import { WalletModule } from '../wallet/wallet.module';
 import { DeliveryModule } from '../delivery/delivery.module';
 import { AssignmentsModule } from '../assignments/assignments.module';
 
@@ -21,6 +22,7 @@ import { AssignmentsModule } from '../assignments/assignments.module';
     PromoCodesModule,
     NotificationsModule,
     RewardsModule,
+    WalletModule,
     DeliveryModule,
     AssignmentsModule,
   ],

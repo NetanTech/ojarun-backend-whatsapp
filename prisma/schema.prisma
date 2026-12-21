@@ -97,11 +97,19 @@ model Customer {
   contextSummary          String?                @map("context_summary")
   contextSummaryUpdatedAt DateTime?              @map("context_summary_updated_at") @db.Timestamptz(6)
   points                  Int                    @default(0)
+  // Store credit in naira. The wallet ledger is the source of truth; this
+  // cached balance is updated in the same transaction as each ledger row.
+  walletBalance           Decimal                @default(0) @map("wallet_balance") @db.Decimal(12, 2)
   referralCode            String                 @unique @map("referral_code")
   referredById            String?                @map("referred_by_id") @db.Uuid
   referredBy              Customer?              @relation("Referrals", fields: [referredById], references: [id])
   referrals               Customer[]             @relation("Referrals")
   rewardTransactions      RewardTransaction[]
+  walletEntries           WalletEntry[]
+  referralRewardsEarned   ReferralReward[]       @relation("ReferrerRewards")
+  referralRewardsGenerated ReferralReward[]      @relation("ReferredRewards")
+  deliveryOfferUses       DeliveryOfferUse[]
+  refundRequests          RefundRequest[]
   reviews                 OrderReview[]
 
   @@map("customers")
@@ -320,6 +328,9 @@ model Order {
   paidAt            DateTime?         @map("paid_at") @db.Timestamptz(6)
   promoCodeId       String?           @map("promo_code_id") @db.Uuid
   discountAmount    Decimal           @default(0) @map("discount_amount") @db.Decimal(12, 2)
+  walletAmount      Decimal           @default(0) @map("wallet_amount") @db.Decimal(12, 2)
+  deliveryDiscountAmount Decimal      @default(0) @map("delivery_discount_amount") @db.Decimal(12, 2)
+  deliveredAt       DateTime?         @map("delivered_at") @db.Timestamptz(6)
   cancelReason      String?           @map("cancel_reason")
   createdAt         DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt         DateTime          @updatedAt @map("updated_at") @db.Timestamptz(6)
@@ -328,6 +339,10 @@ model Order {
   customer           Customer          @relation(fields: [customerId], references: [id])
   promoCode          PromoCode?        @relation(fields: [promoCodeId], references: [id])
   rewardTransactions RewardTransaction[]
+  walletEntries      WalletEntry[]
+  referralReward     ReferralReward?
+  deliveryOfferUse   DeliveryOfferUse?
+  refundRequests     RefundRequest[]
   review             OrderReview?
 
   @@index([customerId])
@@ -399,6 +414,37 @@ model OrderItem {
   @@map("order_items")
 }
 
+enum WalletEntryType {
+  referral_credit
+  reward_adjustment
+  redemption
+  redemption_reversal
+  admin_adjustment
+}
+
+enum WalletEntryStatus {
+  posted
+  void
+}
+
+enum ReferralRewardStatus {
+  pending
+  credited
+  void
+}
+
+enum DeliveryOfferStatus {
+  reserved
+  consumed
+  released
+}
+
+enum RefundRequestStatus {
+  pending
+  approved
+  rejected
+}
+
 enum RewardTransactionType {
   earned
   redeemed
@@ -407,6 +453,116 @@ enum RewardTransactionType {
 enum RewardTransactionStatus {
   successful
   failed
+}
+
+model WalletEntry {
+  id          String            @id @default(uuid()) @db.Uuid
+  customerId  String            @map("customer_id") @db.Uuid
+  orderId     String?           @map("order_id") @db.Uuid
+  type        WalletEntryType
+  // Positive credits the wallet. Negative debits it.
+  amount      Decimal           @db.Decimal(12, 2)
+  status      WalletEntryStatus @default(posted)
+  description String
+  reference   String            @unique
+  adminId     String?           @map("admin_id") @db.Uuid
+  adminEmail  String?           @map("admin_email")
+  createdAt   DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  order    Order?   @relation(fields: [orderId], references: [id])
+
+  @@index([customerId, createdAt])
+  @@map("wallet_entries")
+}
+
+model ReferralReward {
+  id                 String                @id @default(uuid()) @db.Uuid
+  referrerId         String                @map("referrer_id") @db.Uuid
+  referredCustomerId String                @map("referred_customer_id") @db.Uuid
+  orderId            String                @unique @map("order_id") @db.Uuid
+  eligibleGoods      Decimal               @map("eligible_goods") @db.Decimal(12, 2)
+  ratePercent        Decimal               @map("rate_percent") @db.Decimal(5, 2)
+  amount             Decimal               @db.Decimal(12, 2)
+  status             ReferralRewardStatus  @default(pending)
+  creditDueAt        DateTime?             @map("credit_due_at") @db.Timestamptz(6)
+  creditedAt         DateTime?             @map("credited_at") @db.Timestamptz(6)
+  createdAt          DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime              @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  referrer         Customer @relation("ReferrerRewards", fields: [referrerId], references: [id])
+  referredCustomer Customer @relation("ReferredRewards", fields: [referredCustomerId], references: [id])
+  order            Order    @relation(fields: [orderId], references: [id])
+
+  @@index([referrerId, status])
+  @@index([status, creditDueAt])
+  @@map("referral_rewards")
+}
+
+model DeliveryOfferUse {
+  id         String              @id @default(uuid()) @db.Uuid
+  customerId String              @map("customer_id") @db.Uuid
+  orderId    String              @unique @map("order_id") @db.Uuid
+  amount     Decimal             @db.Decimal(12, 2)
+  status     DeliveryOfferStatus @default(reserved)
+  createdAt  DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt  DateTime            @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  order    Order    @relation(fields: [orderId], references: [id])
+
+  @@index([customerId, status])
+  @@map("delivery_offer_uses")
+}
+
+model RefundRequest {
+  id           String              @id @default(uuid()) @db.Uuid
+  customerId   String              @map("customer_id") @db.Uuid
+  orderId      String              @map("order_id") @db.Uuid
+  reason       String
+  status       RefundRequestStatus @default(pending)
+  late         Boolean             @default(false)
+  receiptAt    DateTime            @map("receipt_at") @db.Timestamptz(6)
+  requestedAt  DateTime            @default(now()) @map("requested_at") @db.Timestamptz(6)
+  reviewedAt   DateTime?           @map("reviewed_at") @db.Timestamptz(6)
+  reviewNote   String?             @map("review_note")
+  refundAmount Decimal?            @map("refund_amount") @db.Decimal(12, 2)
+  reviewedByAdminId String?        @map("reviewed_by_admin_id") @db.Uuid
+  reviewedByEmail   String?        @map("reviewed_by_email")
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  order    Order    @relation(fields: [orderId], references: [id])
+
+  @@index([status, requestedAt])
+  @@index([orderId])
+  @@map("refund_requests")
+}
+
+model ProgrammeSettings {
+  id                       String   @id @default("default")
+  referralEnabled          Boolean  @default(true) @map("referral_enabled")
+  referralRatePercent      Decimal  @default(3) @map("referral_rate_percent") @db.Decimal(5, 2)
+  deliveryDiscountAmount   Decimal  @default(500) @map("delivery_discount_amount") @db.Decimal(12, 2)
+  deliveryDiscountOrders   Int      @default(3) @map("delivery_discount_orders")
+  updatedAt                DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  updatedByAdminId         String?  @map("updated_by_admin_id") @db.Uuid
+  updatedByEmail           String?  @map("updated_by_email")
+
+  @@map("programme_settings")
+}
+
+model ProgrammeSettingChange {
+  id            String   @id @default(uuid()) @db.Uuid
+  adminId       String   @map("admin_id") @db.Uuid
+  adminEmail    String   @map("admin_email")
+  field         String
+  previousValue String   @map("previous_value")
+  newValue      String   @map("new_value")
+  reason        String
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([createdAt])
+  @@map("programme_setting_changes")
 }
 
 model RewardTransaction {

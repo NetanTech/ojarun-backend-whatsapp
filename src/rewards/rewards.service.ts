@@ -6,15 +6,7 @@ import {
 } from '@nestjs/common';
 import { RewardTransactionType } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import {
-  REFERRAL_REFERRER_BONUS,
-  REFERRAL_SIGNUP_BONUS,
-  pointsForAmount,
-  tierForPoints,
-} from './rewards.util';
-
-const REFERRAL_SIGNUP_DESCRIPTION = 'Referral sign-up bonus';
-const REFERRAL_REFERRER_DESCRIPTION = 'Referral bonus';
+import { tierForPoints } from './rewards.util';
 
 @Injectable()
 export class RewardsService {
@@ -90,82 +82,14 @@ export class RewardsService {
     };
   }
 
-  /** Idempotent — safe to call more than once for the same order. */
-  async awardForDeliveredOrder(orderId: string) {
-    const order = await this.prisma.order.findUnique({ where: { id: orderId } });
-    if (!order) return;
-
-    const alreadyAwarded = await this.prisma.rewardTransaction.findFirst({
-      where: { orderId, type: RewardTransactionType.earned },
-      select: { id: true },
-    });
-    if (alreadyAwarded) return;
-
-    const points = pointsForAmount(Number(order.total));
-    if (points <= 0) return;
-
-    try {
-      await this.prisma.$transaction([
-        this.prisma.rewardTransaction.create({
-          data: {
-            customerId: order.customerId,
-            orderId: order.id,
-            type: RewardTransactionType.earned,
-            points,
-            description: `Order #${order.id.slice(0, 8).toUpperCase()}`,
-          },
-        }),
-        this.prisma.customer.update({
-          where: { id: order.customerId },
-          data: { points: { increment: points } },
-        }),
-      ]);
-    } catch (err) {
-      this.logger.error(`Failed to award points for order ${orderId}`, err as Error);
-    }
+  /** Points are no longer earned. Existing balances stay visible and frozen. */
+  async awardForDeliveredOrder(_orderId: string) {
+    return;
   }
 
-  /** Idempotent — safe to call more than once for the same referred customer. */
-  async awardReferralBonuses(referredCustomerId: string, referrerId: string) {
-    const already = await this.prisma.rewardTransaction.findFirst({
-      where: { customerId: referredCustomerId, description: REFERRAL_SIGNUP_DESCRIPTION },
-      select: { id: true },
-    });
-    if (already) return;
-
-    try {
-      await this.prisma.$transaction([
-        this.prisma.rewardTransaction.create({
-          data: {
-            customerId: referredCustomerId,
-            type: RewardTransactionType.earned,
-            points: REFERRAL_SIGNUP_BONUS,
-            description: REFERRAL_SIGNUP_DESCRIPTION,
-          },
-        }),
-        this.prisma.customer.update({
-          where: { id: referredCustomerId },
-          data: { points: { increment: REFERRAL_SIGNUP_BONUS } },
-        }),
-        this.prisma.rewardTransaction.create({
-          data: {
-            customerId: referrerId,
-            type: RewardTransactionType.earned,
-            points: REFERRAL_REFERRER_BONUS,
-            description: REFERRAL_REFERRER_DESCRIPTION,
-          },
-        }),
-        this.prisma.customer.update({
-          where: { id: referrerId },
-          data: { points: { increment: REFERRAL_REFERRER_BONUS } },
-        }),
-      ]);
-    } catch (err) {
-      this.logger.error(
-        `Failed to award referral bonuses for ${referredCustomerId} / ${referrerId}`,
-        err as Error,
-      );
-    }
+  /** Kept so older call sites compile. Referral rewards now come from purchases. */
+  async awardReferralBonuses(_referredCustomerId: string, _referrerId: string) {
+    return;
   }
 
   async redeemPoints(
