@@ -465,6 +465,8 @@ model WalletEntry {
   status      WalletEntryStatus @default(posted)
   description String
   reference   String            @unique
+  adminId     String?           @map("admin_id") @db.Uuid
+  adminEmail  String?           @map("admin_email")
   createdAt   DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
 
   customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
@@ -525,6 +527,8 @@ model RefundRequest {
   reviewedAt   DateTime?           @map("reviewed_at") @db.Timestamptz(6)
   reviewNote   String?             @map("review_note")
   refundAmount Decimal?            @map("refund_amount") @db.Decimal(12, 2)
+  reviewedByAdminId String?        @map("reviewed_by_admin_id") @db.Uuid
+  reviewedByEmail   String?        @map("reviewed_by_email")
 
   customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
   order    Order    @relation(fields: [orderId], references: [id])
@@ -532,6 +536,33 @@ model RefundRequest {
   @@index([status, requestedAt])
   @@index([orderId])
   @@map("refund_requests")
+}
+
+model ProgrammeSettings {
+  id                       String   @id @default("default")
+  referralEnabled          Boolean  @default(true) @map("referral_enabled")
+  referralRatePercent      Decimal  @default(3) @map("referral_rate_percent") @db.Decimal(5, 2)
+  deliveryDiscountAmount   Decimal  @default(500) @map("delivery_discount_amount") @db.Decimal(12, 2)
+  deliveryDiscountOrders   Int      @default(3) @map("delivery_discount_orders")
+  updatedAt                DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  updatedByAdminId         String?  @map("updated_by_admin_id") @db.Uuid
+  updatedByEmail           String?  @map("updated_by_email")
+
+  @@map("programme_settings")
+}
+
+model ProgrammeSettingChange {
+  id            String   @id @default(uuid()) @db.Uuid
+  adminId       String   @map("admin_id") @db.Uuid
+  adminEmail    String   @map("admin_email")
+  field         String
+  previousValue String   @map("previous_value")
+  newValue      String   @map("new_value")
+  reason        String
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([createdAt])
+  @@map("programme_setting_changes")
 }
 
 model RewardTransaction {

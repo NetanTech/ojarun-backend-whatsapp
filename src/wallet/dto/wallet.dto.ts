@@ -1,5 +1,6 @@
 import { Type } from 'class-transformer';
 import {
+  IsBoolean,
   IsIn,
   IsInt,
   IsNumber,
@@ -63,6 +64,52 @@ export class AdjustWalletDto {
   @Type(() => Number)
   @IsNumber()
   amount!: number;
+
+  @IsString()
+  @MinLength(4)
+  @MaxLength(300)
+  reason!: string;
+}
+
+export class SearchWalletCustomersDto {
+  @IsString()
+  @MinLength(2)
+  @MaxLength(80)
+  q!: string;
+}
+
+export class CostReportQueryDto {
+  @IsOptional()
+  @IsString()
+  from?: string;
+
+  @IsOptional()
+  @IsString()
+  to?: string;
+}
+
+export class UpdateProgrammeSettingsDto {
+  @IsOptional()
+  @IsBoolean()
+  referralEnabled?: boolean;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  referralRatePercent?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  deliveryDiscountAmount?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  deliveryDiscountOrders?: number;
 
   @IsString()
   @MinLength(4)

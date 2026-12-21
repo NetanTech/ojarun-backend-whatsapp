@@ -15,10 +15,11 @@ import {
 import { randomBytes } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { AuthAdmin } from '../auth/current-admin.decorator';
+import { ProgrammeSettingsService } from './programme-settings.service';
 import {
   CREDIT_DELAY_MS,
-  NEW_CUSTOMER_DELIVERY_ORDERS,
-  REFERRAL_RATE_PERCENT,
+  UNDELIVERED_REWARD_CUTOFF_MS,
   REFUND_WINDOW_MS,
   deliveryDiscountFor,
   eligibleGoodsValue,
@@ -35,6 +36,7 @@ export class WalletService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly notifications: NotificationsService,
+    private readonly settings: ProgrammeSettingsService,
   ) {}
 
   async getSummary(customerId: string) {
@@ -140,7 +142,8 @@ export class WalletService {
       return { eligible: false, discount: 0, remaining: 0 };
     }
 
-    const remaining = Math.max(0, NEW_CUSTOMER_DELIVERY_ORDERS - delivered - (
+    const programme = await this.settings.get();
+    const remaining = Math.max(0, programme.deliveryDiscountOrders - delivered - (
       await this.prisma.deliveryOfferUse.count({
         where: { customerId, status: DeliveryOfferStatus.reserved },
       })
@@ -149,7 +152,7 @@ export class WalletService {
       return { eligible: false, discount: 0, remaining: 0 };
     }
 
-    const discount = deliveryDiscountFor(deliveryFee);
+    const discount = deliveryDiscountFor(deliveryFee, programme.deliveryDiscountAmount);
     return {
       eligible: discount > 0,
       discount,
@@ -208,8 +211,11 @@ export class WalletService {
     });
     if (!order?.customer.referredById) return;
 
+    const programme = await this.settings.get();
+    if (!programme.referralEnabled) return;
+
     const eligible = eligibleGoodsValue(Number(order.subtotal), Number(order.discountAmount));
-    const amount = referralRewardAmount(eligible);
+    const amount = referralRewardAmount(eligible, programme.referralRatePercent);
     if (amount <= 0) return;
 
     try {
@@ -219,9 +225,11 @@ export class WalletService {
           referredCustomerId: order.customerId,
           orderId: order.id,
           eligibleGoods: new Prisma.Decimal(eligible.toFixed(2)),
-          ratePercent: new Prisma.Decimal(REFERRAL_RATE_PERCENT.toFixed(2)),
+          ratePercent: new Prisma.Decimal(programme.referralRatePercent.toFixed(2)),
           amount: new Prisma.Decimal(amount.toFixed(2)),
           status: ReferralRewardStatus.pending,
+          // Brief: credit exactly 24h after purchase placement, not delivery.
+          creditDueAt: new Date(order.createdAt.getTime() + CREDIT_DELAY_MS),
         },
       });
     } catch (err) {
@@ -278,13 +286,12 @@ export class WalletService {
     if (!reward || reward.status !== ReferralRewardStatus.pending) return;
 
     const eligible = eligibleGoodsValue(Number(order.subtotal), Number(order.discountAmount));
-    const amount = referralRewardAmount(eligible);
+    const amount = referralRewardAmount(eligible, Number(reward.ratePercent));
     await this.prisma.referralReward.update({
       where: { id: reward.id },
       data: {
         eligibleGoods: new Prisma.Decimal(eligible.toFixed(2)),
         amount: new Prisma.Decimal(amount.toFixed(2)),
-        creditDueAt: new Date(deliveredAt.getTime() + CREDIT_DELAY_MS),
         status: amount > 0 ? ReferralRewardStatus.pending : ReferralRewardStatus.void,
       },
     });
@@ -301,10 +308,18 @@ export class WalletService {
 
     for (const reward of due) {
       if (reward.order.status !== OrderStatus.delivered) {
-        await this.prisma.referralReward.update({
-          where: { id: reward.id },
-          data: { status: ReferralRewardStatus.void },
-        });
+        // Cancelled orders are voided in onOrderCancelled. A valid order that
+        // is still on its way keeps the reward pending until it is delivered,
+        // unless it has been undelivered past the cutoff.
+        const overdue =
+          reward.creditDueAt != null &&
+          now.getTime() - reward.creditDueAt.getTime() > UNDELIVERED_REWARD_CUTOFF_MS;
+        if (reward.order.status === OrderStatus.cancelled || overdue) {
+          await this.prisma.referralReward.update({
+            where: { id: reward.id },
+            data: { status: ReferralRewardStatus.void },
+          });
+        }
         continue;
       }
 
@@ -405,7 +420,16 @@ export class WalletService {
       orderBy: { requestedAt: 'desc' },
       include: {
         customer: { select: { name: true, whatsappNumber: true } },
-        order: { select: { id: true, subtotal: true, total: true, status: true } },
+        order: {
+          select: {
+            id: true,
+            subtotal: true,
+            total: true,
+            status: true,
+            walletAmount: true,
+            discountAmount: true,
+          },
+        },
       },
       take: 100,
     });
@@ -415,7 +439,12 @@ export class WalletService {
       customerPhone: row.customer.whatsappNumber,
       orderShortId: row.order.id.slice(0, 8).toUpperCase(),
       orderSubtotal: Number(row.order.subtotal),
+      eligibleGoods: eligibleGoodsValue(
+        Number(row.order.subtotal),
+        Number(row.order.discountAmount),
+      ),
       orderTotal: Number(row.order.total),
+      walletAmount: Number(row.order.walletAmount),
       orderStatus: row.order.status,
     }));
   }
@@ -424,7 +453,8 @@ export class WalletService {
     id: string,
     decision: 'approved' | 'rejected',
     reviewNote: string | undefined,
-    refundAmount?: number,
+    refundAmount: number | undefined,
+    admin: AuthAdmin,
   ) {
     const request = await this.prisma.refundRequest.findUnique({
       where: { id },
@@ -442,6 +472,8 @@ export class WalletService {
           status: RefundRequestStatus.rejected,
           reviewedAt: new Date(),
           reviewNote: reviewNote?.trim() || null,
+          reviewedByAdminId: admin.id,
+          reviewedByEmail: admin.email,
         },
       });
       await this.notifications.create(
@@ -470,6 +502,8 @@ export class WalletService {
           reviewedAt: new Date(),
           reviewNote: reviewNote?.trim() || null,
           refundAmount: new Prisma.Decimal(amount.toFixed(2)),
+          reviewedByAdminId: admin.id,
+          reviewedByEmail: admin.email,
         },
       });
 
@@ -526,7 +560,219 @@ export class WalletService {
     }));
   }
 
-  async adjustWallet(customerId: string, amount: number, reason: string) {
+  async searchCustomers(query: string) {
+    const q = query.trim();
+    if (q.length < 2) {
+      throw new BadRequestException('Enter at least 2 characters to search.');
+    }
+
+    const digits = q.replace(/\D/g, '');
+    const phoneNeedles = new Set<string>();
+    if (digits.length >= 7) {
+      phoneNeedles.add(digits);
+      if (digits.startsWith('0')) phoneNeedles.add(`234${digits.slice(1)}`);
+      if (digits.startsWith('234')) phoneNeedles.add(`0${digits.slice(3)}`);
+    }
+
+    const customers = await this.prisma.customer.findMany({
+      where: {
+        OR: [
+          { name: { contains: q, mode: 'insensitive' } },
+          { whatsappNumber: { contains: q } },
+          ...[...phoneNeedles].map((needle) => ({ whatsappNumber: { contains: needle } })),
+          { email: { contains: q, mode: 'insensitive' } },
+          { referralCode: { contains: q.toUpperCase() } },
+          ...(/^[0-9a-f-]{36}$/i.test(q) ? [{ id: q }] : []),
+        ],
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 20,
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        whatsappNumber: true,
+        referralCode: true,
+        walletBalance: true,
+        referredBy: { select: { name: true, referralCode: true } },
+        _count: { select: { referrals: true } },
+      },
+    });
+
+    return customers.map((customer) => ({
+      id: customer.id,
+      name: customer.name,
+      email: customer.email,
+      phone: customer.whatsappNumber,
+      referralCode: customer.referralCode,
+      walletBalance: Number(customer.walletBalance),
+      referredByName: customer.referredBy?.name ?? null,
+      referredByCode: customer.referredBy?.referralCode ?? null,
+      referralCount: customer._count.referrals,
+    }));
+  }
+
+  async getCustomerLedger(customerId: string) {
+    const customer = await this.prisma.customer.findUnique({
+      where: { id: customerId },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        whatsappNumber: true,
+        referralCode: true,
+        walletBalance: true,
+        referredBy: { select: { name: true, whatsappNumber: true, referralCode: true } },
+        _count: { select: { referrals: true } },
+      },
+    });
+    if (!customer) throw new NotFoundException('Customer not found');
+
+    const [summary, entries, referrals, offers] = await Promise.all([
+      this.getSummary(customerId),
+      this.prisma.walletEntry.findMany({
+        where: { customerId },
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+        include: { order: { select: { id: true } } },
+      }),
+      this.prisma.customer.findMany({
+        where: { referredById: customerId },
+        orderBy: { createdAt: 'desc' },
+        take: 50,
+        select: {
+          id: true,
+          name: true,
+          whatsappNumber: true,
+          createdAt: true,
+          referralRewardsGenerated: {
+            select: { amount: true, status: true },
+          },
+        },
+      }),
+      this.prisma.deliveryOfferUse.findMany({
+        where: { customerId },
+        orderBy: { createdAt: 'desc' },
+        take: 20,
+      }),
+    ]);
+
+    return {
+      id: customer.id,
+      name: customer.name,
+      email: customer.email,
+      phone: customer.whatsappNumber,
+      referralCode: customer.referralCode,
+      walletBalance: Number(customer.walletBalance),
+      referredBy: customer.referredBy
+        ? {
+            name: customer.referredBy.name,
+            phone: customer.referredBy.whatsappNumber,
+            referralCode: customer.referredBy.referralCode,
+          }
+        : null,
+      referralCount: customer._count.referrals,
+      pendingReferral: summary.pendingReferral,
+      totalEarned: summary.totalEarned,
+      totalRedeemed: summary.totalRedeemed,
+      entries: entries.map((entry) => ({
+        id: entry.id,
+        createdAt: entry.createdAt,
+        type: entry.type,
+        amount: Number(entry.amount),
+        status: entry.status,
+        description: entry.description,
+        reference: entry.reference,
+        orderShortId: entry.orderId ? entry.orderId.slice(0, 8).toUpperCase() : null,
+        adminEmail: entry.adminEmail,
+      })),
+      referrals: referrals.map((referral) => ({
+        id: referral.id,
+        name: referral.name,
+        phone: referral.whatsappNumber,
+        createdAt: referral.createdAt,
+        rewards: referral.referralRewardsGenerated.reduce(
+          (sum, reward) => sum + (reward.status === 'void' ? 0 : Number(reward.amount)),
+          0,
+        ),
+      })),
+      deliveryOffers: offers.map((offer) => ({
+        orderShortId: offer.orderId.slice(0, 8).toUpperCase(),
+        amount: Number(offer.amount),
+        status: offer.status,
+        createdAt: offer.createdAt,
+      })),
+    };
+  }
+
+  async costReport(from?: string, to?: string) {
+    const start = from ? new Date(`${from}T00:00:00+01:00`) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    const end = to ? new Date(`${to}T23:59:59.999+01:00`) : new Date();
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || start > end) {
+      throw new BadRequestException('Use a valid date range.');
+    }
+
+    const orders = await this.prisma.order.findMany({
+      where: {
+        status: OrderStatus.delivered,
+        OR: [
+          { deliveredAt: { gte: start, lte: end } },
+          { deliveredAt: null, updatedAt: { gte: start, lte: end } },
+        ],
+      },
+      orderBy: [{ deliveredAt: 'desc' }, { updatedAt: 'desc' }],
+      take: 500,
+      include: {
+        customer: { select: { name: true, whatsappNumber: true } },
+        referralReward: { select: { amount: true, status: true } },
+      },
+    });
+
+    const rows = orders.map((order) => {
+      const commission = Number(order.agentFee);
+      const referralReward =
+        order.referralReward && order.referralReward.status !== ReferralRewardStatus.void
+          ? Number(order.referralReward.amount)
+          : 0;
+      const deliveryDiscount = Number(order.deliveryDiscountAmount);
+      return {
+        orderId: order.id,
+        orderShortId: order.id.slice(0, 8).toUpperCase(),
+        deliveredAt: order.deliveredAt,
+        customerName: order.customer.name,
+        customerPhone: order.customer.whatsappNumber,
+        goods: eligibleGoodsValue(Number(order.subtotal), Number(order.discountAmount)),
+        commission,
+        referralReward,
+        referralStatus: order.referralReward?.status ?? null,
+        deliveryDiscount,
+        remainingCommission: naira(commission - referralReward - deliveryDiscount),
+      };
+    });
+
+    const totals = rows.reduce(
+      (sum, row) => ({
+        orders: sum.orders + 1,
+        goods: naira(sum.goods + row.goods),
+        commission: naira(sum.commission + row.commission),
+        referralReward: naira(sum.referralReward + row.referralReward),
+        deliveryDiscount: naira(sum.deliveryDiscount + row.deliveryDiscount),
+        remainingCommission: naira(sum.remainingCommission + row.remainingCommission),
+      }),
+      {
+        orders: 0,
+        goods: 0,
+        commission: 0,
+        referralReward: 0,
+        deliveryDiscount: 0,
+        remainingCommission: 0,
+      },
+    );
+
+    return { from: start, to: end, totals, orders: rows };
+  }
+
+  async adjustWallet(customerId: string, amount: number, reason: string, admin: AuthAdmin) {
     const value = naira(amount);
     if (value === 0) throw new BadRequestException('Adjustment amount cannot be zero.');
     if (reason.trim().length < 4) {
@@ -534,6 +780,9 @@ export class WalletService {
     }
     const customer = await this.prisma.customer.findUnique({ where: { id: customerId } });
     if (!customer) throw new NotFoundException('Customer not found');
+    if (value < 0 && Number(customer.walletBalance) + value < 0) {
+      throw new BadRequestException('This debit is larger than the customer wallet balance.');
+    }
 
     await this.prisma.$transaction(async (tx) => {
       await this.postEntry(tx, {
@@ -542,16 +791,21 @@ export class WalletService {
         amount: value,
         description: reason.trim(),
         reference: `admin:${customerId}:${randomBytes(6).toString('hex')}`,
+        adminId: admin.id,
+        adminEmail: admin.email,
       });
     });
-    return this.getSummary(customerId);
+    return this.getCustomerLedger(customerId);
   }
 
   private async adjustReferralForRefund(tx: Tx, orderId: string, retainedGoods: number) {
     const reward = await tx.referralReward.findUnique({ where: { orderId } });
     if (!reward || reward.status === ReferralRewardStatus.void) return;
 
-    const nextAmount = referralRewardAmount(Math.max(retainedGoods, 0));
+    const nextAmount = referralRewardAmount(
+      Math.max(retainedGoods, 0),
+      Number(reward.ratePercent),
+    );
     const previous = Number(reward.amount);
 
     if (reward.status === ReferralRewardStatus.pending) {
@@ -620,6 +874,8 @@ export class WalletService {
       amount: number;
       description: string;
       reference: string;
+      adminId?: string;
+      adminEmail?: string;
     },
   ) {
     const amount = naira(input.amount);
@@ -642,6 +898,8 @@ export class WalletService {
         amount: new Prisma.Decimal(amount.toFixed(2)),
         description: input.description,
         reference: input.reference,
+        adminId: input.adminId,
+        adminEmail: input.adminEmail,
       },
     });
     await tx.customer.update({
@@ -661,6 +919,7 @@ export class WalletService {
     reviewedAt: Date | null;
     reviewNote: string | null;
     refundAmount: Prisma.Decimal | null;
+    reviewedByEmail?: string | null;
   }) {
     return {
       id: request.id,
@@ -673,6 +932,7 @@ export class WalletService {
       reviewedAt: request.reviewedAt,
       reviewNote: request.reviewNote,
       refundAmount: request.refundAmount != null ? Number(request.refundAmount) : null,
+      reviewedByEmail: request.reviewedByEmail ?? null,
     };
   }
 }
